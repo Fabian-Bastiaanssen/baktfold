@@ -564,7 +564,7 @@ def run(
         raise FileNotFoundError(f"Parquet file not found at {parquet_path}. Please ensure the database is correctly installed.")
     swissprot = pl.scan_parquet(parquet_path)
     data['features'] = combined_features_sorted
-    features_df = pl.DataFrame(data['features'], orient="row", infer_schema_length =10000 ).lazy()
+    features_df = pl.DataFrame(data['features'], orient="row", infer_schema_length =None, strict=False ).lazy()
     linked_df = features_df.with_columns(pl.row_index().alias("feat_index")).explode("pstc").with_columns(pl.coalesce(pl.col('pstc').struct.field("id").str.extract(r"af_([^_]+)_"), pl.col('pstc').struct.field("id")).alias("ids")).join(swissprot, left_on=pl.col("ids"), right_on=pl.col("accessions"), how="left")
     id_df = (linked_df.with_columns(pl.col("pstc").struct.with_fields(go_ids=pl.col("go_ids").explode().unique().implode().over("ids").list.drop_nulls()))
             .with_columns(pl.col("pstc").explode().unique().implode().over("feat_index").list.drop_nulls(),
