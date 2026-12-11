@@ -25,3 +25,4 @@ dependencies:
   - pholdlib >=0.1.2
   - httpx >=0.29.0
   - rust >=1.100
+  - uv >=0.13.9
