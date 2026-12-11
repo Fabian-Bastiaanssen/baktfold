@@ -732,4 +732,4 @@ def swissprot_create_linked_db(db_dir: Path, threads: int =1) -> None:
             pl.col("db_references").list.eval(pl.element().filter(pl.element().struct.field("db_type") == "GO").struct.field("id")).list.drop_nulls().alias("go_ids"),
             pl.row_index().alias("row_index")
         ).explode('accessions')
-        .sink_parquet("../uniprot_dumps/linked_db.parquet", maintain_order=False))
+        .sink_parquet({db_dir}/'linked_db.parquet', maintain_order=False))
