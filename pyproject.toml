@@ -62,7 +62,9 @@ dependencies = [
         "xopen >=1.5.0",
         "protobuf >=3.20",
         "tiktoken >=0.5.0",
-        "pholdlib >=0.1.2"
+        "pholdlib >=0.1.2",
+        "httpx ==0.29.0",
+        "rust ==1.100"
     ]
 
 [project.scripts]
@@ -95,4 +97,12 @@ zip-safe = true  # This just means it's safe to zip up the bdist
 version = {file = "src/baktfold/utils/VERSION"}
 
 [tool.setuptools.package-data]
-baktfold = ["features/autotune_data/*.fasta.gz", "utils/VERSION", "utils/CITATION"]
+baktfold = [
+    "features/autotune_data/*.fasta.gz",
+    "utils/VERSION",
+    "utils/CITATION",
+    "databases/Cargo.toml",
+    "databases/Cargo.lock",
+    "databases/bin/*",
+    "databases/src/*",
+]

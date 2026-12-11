@@ -1,9 +1,13 @@
 import hashlib
+import os
 import shutil
 import sys
 import tarfile
 from pathlib import Path
-
+import subprocess
+import gzip
+os.environ["POLARS_MAX_THREADS"] = "4"
+import polars as pl
 import requests
 from alive_progress import alive_bar
 from loguru import logger
@@ -11,7 +15,7 @@ from huggingface_hub import hf_hub_download
 
 from baktfold.utils.util import atomic_write_path, remove_directory
 from baktfold.utils.external_tools import ExternalTool
-
+from baktfold.databases.rust import get_binary
 # (connect_timeout, read_timeout) seconds for HTTP downloads.
 _DOWNLOAD_TIMEOUT = (30, 120)
 
@@ -216,6 +220,8 @@ baktfold_DB_FOLDSEEK_GPU_NAMES = [
 ]
 
 
+
+
 def install_database(db_dir: Path, foldseek_gpu: bool, threads: int) -> None:
     """
     Install the baktfold database.
@@ -288,7 +294,7 @@ def install_database(db_dir: Path, foldseek_gpu: bool, threads: int) -> None:
         # untar raises on extract failure, so unlink is reached only on success.
         untar(tarball_path, db_dir, DICT)
         tarball_path.unlink()
-
+        swissprot_create_linked_db(db_dir, threads)
     if foldseek_gpu:
         if gpu_flag:
             logger.info("All baktfold database files compatible with Foldseek-GPU are present")
@@ -296,7 +302,7 @@ def install_database(db_dir: Path, foldseek_gpu: bool, threads: int) -> None:
             logger.info("Some baktfold database files compatible with Foldseek-GPU are missing")
             logger.info("Creating them")
             foldseek_makepaddedseqdb(db_dir)
-
+    
     logger.info("Database download and processing complete")
 
 
@@ -595,6 +601,13 @@ def check_db_installation(db_dir: Path, foldseek_gpu: bool) -> bool:
                 f"(missing table(s): {', '.join(missing)}); it will be updated"
             )
             downloaded_flag = False
+        # check if Path(db_dir) /linked_db.parquet exists
+        missing_swissprot = not os.path.exists(Path(db_dir) / "linked_db.parquet")
+        if missing_swissprot:
+            logger.warning(
+                f"SwissProt linked database file {Path(db_dir) / 'linked_db.parquet'} is missing; it will be updated"
+            )
+            downloaded_flag = False
 
     gpu_flag = True
     if foldseek_gpu:
@@ -684,4 +697,39 @@ def foldseek_makepaddedseqdb(db_dir: Path) -> None:
 
 
 
+def download_swissprot_file(url: str, path: Path, binary: Path) -> str:
+    """
+    download a SwissProt file from the EBI FTP server using aria2c. If the file already exists, it will not be downloaded again.
+    """
+    subprocess.run(f"aria2c -x 8 -s 8 --min-split-size=32M --retry-wait=10 --max-tries=0  -d {path.parent} -o {path.name}   {url}", shell=True, check=True)
+    subprocess.run(f"gzip -fd {path}", shell=True, check=True)
+
+def swissprot_create_linked_db(db_dir: Path, threads: int =1) -> None:
+    """
+    Create a linked database from the SwissProt file using the Rust binary.
+    """
+    SWISSPROT_URLS = {"swissprot": "https://ftp.ebi.ac.uk/pub/databases/uniprot/current_release/knowledgebase/complete/uniprot_sprot.dat.gz",
+                  "viruses": "https://ftp.ebi.ac.uk/pub/databases/uniprot/current_release/knowledgebase/taxonomic_divisions/uniprot_trembl_viruses.dat.gz",
+                  "bacteria": "https://ftp.ebi.ac.uk/pub/databases/uniprot/current_release/knowledgebase/taxonomic_divisions/uniprot_trembl_bacteria.dat.gz",
+                  "archaea": "https://ftp.ebi.ac.uk/pub/databases/uniprot/current_release/knowledgebase/taxonomic_divisions/uniprot_trembl_archaea.dat.gz"}
+    files =[]
+    exe = get_binary(Path(__file__).resolve().parent)
+    for name, url in SWISSPROT_URLS.items():
+        tmp_path = Path(f"{db_dir}/{name}.dat.gz")
+        print(f"Downloading {name} from {url} to {tmp_path}")
+        download_swissprot_file(url=url, path=tmp_path, binary=exe)
+        subprocess.run(f"{exe} {db_dir/name}.dat {db_dir/name}.jsonl --workers {threads} --chunk-records 50000", shell=True, check=True)
+        files.append(f"{db_dir/name}.jsonl")
+    input_schema = {"dataset": pl.String, "accessions": pl.List(pl.String), "entry_names": pl.List(pl.String), "gene_names": pl.List(pl.Struct([pl.Field("gene_type", pl.String), pl.Field("value", pl.String)])), "db_references": pl.List(pl.Struct([pl.Field("db_type", pl.String), pl.Field("id", pl.String)]))}
     
+    archae = pl.scan_ndjson(files, schema=input_schema)
+    (archae.with_columns(
+            pl.col("entry_names").list.first(),
+            pl.col("entry_names").alias("all_entry_names"),
+            pl.col("gene_names").list.eval(pl.element().filter(pl.element().struct.field("gene_type") == "Primary").struct.field("value")).list.drop_nulls().alias("primary_gene_name"),
+            pl.col("gene_names").list.eval(pl.element().filter(pl.element().struct.field("gene_type").is_in(["Synonym", "Primary"])).struct.field("value")).list.drop_nulls(),
+            pl.col("db_references").list.eval(pl.format("{}:{}", pl.element().filter(pl.element().struct.field("db_type") != "GO").struct.field("db_type"),pl.element().filter(pl.element().struct.field("db_type") != "GO").struct.field("id"))),
+            pl.col("db_references").list.eval(pl.element().filter(pl.element().struct.field("db_type") == "GO").struct.field("id")).list.drop_nulls().alias("go_ids"),
+            pl.row_index().alias("row_index")
+        ).explode('accessions')
+        .sink_parquet("../uniprot_dumps/linked_db.parquet", maintain_order=False))

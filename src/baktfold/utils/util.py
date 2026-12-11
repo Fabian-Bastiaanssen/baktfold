@@ -5,7 +5,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Union
+from typing import Any, Dict, Iterator, List, Union, Optional
 
 from loguru import logger
 from datetime import datetime
@@ -149,11 +149,50 @@ def print_citation():
             echo_click(line)
 
 
+# log_fmt = (
+#     "[<green>{time:YYYY-MM-DD HH:mm:ss}</green>] <level>{level: <8}</level> | "
+#     "<level>{message}</level>"
+# )
+
+_last_log_time: Optional[float] = None
+
 log_fmt = (
-    "[<green>{time:YYYY-MM-DD HH:mm:ss}</green>] <level>{level: <8}</level> | "
+    "<green>{time:YYYY-MM-DD HH:mm:ss.SSS}</green> "
+    "<cyan>{extra[delta]}</cyan> "
+    "<level>{level: <8}</level> | "
     "<level>{message}</level>"
 )
 
+
+def add_delta(record: Dict[str, Any]) -> None:
+    """Attach time elapsed since the previous log record to record['extra']['delta']."""
+    global _last_log_time
+    try:
+        now = record["time"].timestamp()
+        if _last_log_time is None:
+            delta_str = "+0.000s"
+        else:
+            elapsed = max(0.0, now - _last_log_time)
+            delta_str = f"+{elapsed:.3f}s"
+        _last_log_time = now
+    except Exception:
+        delta_str = "+0.000s"
+    record["extra"]["delta"] = delta_str
+
+
+def configure_default_delta_sink(level: str = "DEBUG") -> None:
+    """Replace Loguru's initial id=0 sink with a delta-patched stderr sink."""
+    global _last_log_time
+    _last_log_time = None
+
+    try:
+        logger.remove(0)
+    except ValueError:
+        # id=0 was already removed on a prior call.
+        pass
+
+    logger.configure(patcher=add_delta)
+    logger.add(sys.stderr, format=log_fmt, level=level, enqueue=False)
 # Module-level register of every loguru sink that ``begin_baktfold`` installed.
 # loguru's logger is a process-wide singleton — without tracking, every
 # re-invocation stacks a new file handler and a new ``sys.exit``-on-error
@@ -255,7 +294,7 @@ def print_splash():
       None
     """
     click.echo(
-        """\b
+        r"""\b
 
   _           _    _    __      _     _ 
  | |         | |  | |  / _|    | |   | |

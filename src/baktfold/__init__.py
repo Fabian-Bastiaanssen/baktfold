@@ -13,7 +13,7 @@ from baktfold.io.fasta_in import parse_protein_input, proteins_to_predict
 from baktfold.databases.db import install_database, validate_db, check_prostT5_download, download_zenodo_prostT5
 from baktfold.features.create_foldseek_db import generate_foldseek_db_from_aa_3di
 from baktfold.utils.constants import DB_DIR, CNN_DIR
-from baktfold.utils.util import (begin_baktfold, clean_up_temporary_files, end_baktfold, get_version, iter_sequences_once, print_citation, sort_euk_feature_key)
+from baktfold.utils.util import (begin_baktfold, clean_up_temporary_files, end_baktfold, get_version, iter_sequences_once, print_citation, sort_euk_feature_key, configure_default_delta_sink)
 from baktfold.utils.validation import (check_dependencies, instantiate_dirs, validate_outfile, check_genbank_and_prokka)
 
 from baktfold.io.prokka_gbk_to_json import prokka_gbk_to_json
@@ -27,18 +27,20 @@ import baktfold.bakta.config as cfg
 # and dies with "cannot import name 'io' from 'baktfold.io.io'".
 from baktfold.io import io as bakta_io
 from importlib.resources import files
-
+import os
+os.environ["POLARS_MAX_THREADS"] = "4"
+import polars as pl
 # get_T5_model (from predict_3Di), subcommand_predict, subcommand_compare, and
 # run_autotune are lazy-imported inside their handler bodies.  All four
 # transitively import torch (~4 s cold start), so a module-level import made
 # every subcommand — including install, citation, createdb, and convert —
 # pay that cost even though they never call those functions.
 
-log_fmt = (
-    "[<green>{time:YYYY-MM-DD HH:mm:ss}</green>] <level>{level: <8}</level> | "
-    "<level>{message}</level>"
-)
-
+# log_fmt = (
+#     "[<green>{time:YYYY-MM-DD HH:mm:ss}</green>] <level>{level: <8}</level> | "
+#     "<level>{message}</level>"
+# )
+configure_default_delta_sink()
 """
 common options
 """
@@ -360,13 +362,11 @@ def run(
     **kwargs,
 ):
     """baktfold predict then comapare all in one - GPU recommended"""
-
     # validates the directory  (need to before I start baktfold or else no log file is written)
     instantiate_dirs(output, force, protected=[input])
 
     output: Path = Path(output)
     logdir: Path = Path(output) / "logs"
-
     params = {
         "--input": input,
         "--output": output,
@@ -408,7 +408,6 @@ def run(
 
     # initial logging etc
     start_time = begin_baktfold(params, "run")
-
     # check foldseek is installed
     check_dependencies()
 
@@ -559,7 +558,20 @@ def run(
 
     # put back in dictionary
     data['features'] = combined_features_sorted
-
+    parquet_path = database / 'linked_db.parquet'
+    if not parquet_path.exists():
+        logger.error(f"Parquet file not found at {parquet_path}. Please ensure the database is correctly installed.")
+        raise FileNotFoundError(f"Parquet file not found at {parquet_path}. Please ensure the database is correctly installed.")
+    swissprot = pl.scan_parquet(parquet_path)
+    data['features'] = combined_features_sorted
+    features_df = pl.DataFrame(data['features'], orient="row", infer_schema_length =10000 ).lazy()
+    linked_df = features_df.with_columns(pl.row_index().alias("feat_index")).explode("pstc").with_columns(pl.coalesce(pl.col('pstc').struct.field("id").str.extract(r"af_([^_]+)_"), pl.col('pstc').struct.field("id")).alias("ids")).join(swissprot, left_on=pl.col("ids"), right_on=pl.col("accessions"), how="left")
+    id_df = (linked_df.with_columns(pl.col("pstc").struct.with_fields(go_ids=pl.col("go_ids").explode().unique().implode().over("ids").list.drop_nulls()))
+            .with_columns(pl.col("pstc").explode().unique().implode().over("feat_index").list.drop_nulls(),
+                        pl.concat_list(pl.col("db_xrefs"), pl.col("db_references")).explode().unique().implode().over("feat_index").list.drop_nulls().alias("db_xrefs"),
+                        pl.concat_list(pl.col("genes"), pl.col("gene_names")).explode().unique().implode().over("feat_index").list.drop_nulls().alias("genes"),
+                        pl.col("primary_gene_name").explode().unique().implode().list.drop_nulls().over("feat_index").list.join(';'))).drop(["all_entry_names",'ids','entry_names','dataset','row_index', "db_references", "gene_names", "go_ids"]).unique().sort('feat_index').with_columns(pl.coalesce(pl.col("gene"), pl.col("primary_gene_name")).alias("gene")).drop(["primary_gene_name", 'feat_index'])
+    data['features'] =[{k: v for k, v in row.items() if v is not None} for row in id_df.collect().to_dicts()]
     # map features by sequence for io
     features_by_sequence = {seq['id']: [] for seq in data['sequences']}
 
