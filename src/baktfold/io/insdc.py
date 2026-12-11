@@ -603,7 +603,7 @@ def select_ncrna_class(feature: dict) -> str:
 
 
 def select_regulatory_class(feature: dict) -> str:
-    feature_class = feature['class']
+    feature_class = feature.get('class', None)
     if(feature_class is None):
         return bc.INSDC_FEATURE_REGULATORY_CLASS_OTHER
     else:
