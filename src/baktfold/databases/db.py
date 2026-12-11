@@ -1,11 +1,13 @@
 import hashlib
+import json
 import os
 import shutil
 import sys
 import tarfile
+import time
 from pathlib import Path
 import subprocess
-import gzip
+import tempfile
 os.environ["POLARS_MAX_THREADS"] = "4"
 import polars as pl
 import requests
@@ -459,43 +461,32 @@ def download_zenodo_prostT5(model_dir, logdir, threads):
     tarball_path.unlink()
 
 
-def check_prostT5_download(model_dir: Path, model_name: str) -> bool:
-    """
-     Args:
-        model_dir (Path): Directory where the model and tokenizer is be stored.
-        model_name (str): Name of the pre-trained T5 model.
-    Returns:
-        bool: bool to tell baktfold whether to download ProstT5
-    """
-
-    # assumes already has been downloaded
-    download = False
-
-    if model_name == "Rostlab/ProstT5_fp16":
-
-        model_sub_dir = "models--Rostlab--ProstT5_fp16"
-        DICT = PROSTT5_MD5_DICTIONARY
+CACHE_TTL_SECONDS = 7 * 24 * 60 * 60
 
 
-    for key in DICT:
-        for nested_key in DICT[key]:
-            file_path = Path(
-                f"{model_dir}/{model_sub_dir}/{key}/{nested_key}"
-            )
+def _load_cache(cache_path: Path) -> dict[str, dict]:
+  if not cache_path.exists():
+    return {}
+  try:
+    data = json.loads(cache_path.read_text(encoding="utf-8"))
+    return data if isinstance(data, dict) else {}
+  except (OSError, json.JSONDecodeError):
+    logger.warning(f"Ignoring unreadable MD5 cache at {cache_path}; rebuilding.")
+    return {}
 
-            # check file exists
-            if file_path.exists():
-                md5_sum = calc_md5_sum(file_path)
-                if md5_sum != DICT[key][nested_key]:
-                    logger.warning(
-                        f"Corrupt model file {file_path}! MD5 should be '{DICT[key][nested_key]}' but is '{md5_sum}'"
-                    )
-                    download = True
-            else:
-                logger.warning(f"Model file {file_path} does not exist.")
-                download = True
-    
-    return download
+def _save_cache(cache_path: Path, cache: dict[str, dict]) -> None:
+  try:
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=cache_path.parent, prefix=".md5_cache_")
+    try:
+      with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(cache, fh, indent=2, sort_keys=True)
+      os.replace(tmp_name, cache_path)
+    except Exception:
+      Path(tmp_name).unlink(missing_ok=True)
+      raise
+  except OSError as exc:
+    logger.warning(f"Failed to persist MD5 cache to {cache_path}: {exc}")
 
 
 def calc_md5_sum(tarball_path: Path, buffer_size: int = 1024 * 1024) -> str:
@@ -518,7 +509,74 @@ def calc_md5_sum(tarball_path: Path, buffer_size: int = 1024 * 1024) -> str:
             data = fh.read(buffer_size)
     return md5.hexdigest()
 
+def check_prostT5_download(model_dir: Path, model_name: str, max_age_seconds: int = CACHE_TTL_SECONDS,) -> bool:
+    """Verify ProstT5 model files using an MD5 cache that expires after 7 days.
 
+        Args:
+            model_dir: Directory where the model and tokenizer are stored.
+            model_name: Name of the pre-trained T5 model.
+            max_age_seconds: Re-compute MD5 if cached entry is older than this.
+
+        Returns:
+            bool: True if any file is missing or corrupt and needs downloading.
+        """
+    download = False
+    if model_name == "Rostlab/ProstT5_fp16":
+        model_sub_dir = "models--Rostlab--ProstT5_fp16"
+        DICT = PROSTT5_MD5_DICTIONARY
+    else:
+        logger.warning(f"Unsupported model_name '{model_name}'; triggering download check.")
+        return True
+
+    base_dir = model_dir / model_sub_dir
+    cache_path = base_dir / ".md5_cache.json"
+    cache = _load_cache(cache_path)
+    now = time.time()
+    cache_dirty = False
+
+    logger.info(f"Checking ProstT5 model installation in {base_dir}.")
+    for key, nested_dict in DICT.items():
+        for nested_key, expected_md5 in nested_dict.items():
+            rel_key = f"{key}/{nested_key}"
+            file_path = base_dir / key / nested_key
+            if not file_path.exists():
+                logger.warning(f"Model file {file_path} does not exist.")
+                download = True
+                continue
+
+            stat = file_path.stat()
+            entry = cache.get(rel_key)
+            is_fresh = (
+                isinstance(entry, dict)
+                and entry.get("size") == stat.st_size
+                and entry.get("mtime_ns") == stat.st_mtime_ns
+                and entry.get("ino") == stat.st_ino
+                and (now - float(entry.get("checked_at", 0.0))) < max_age_seconds
+                and entry.get("md5") == expected_md5
+            )
+            if is_fresh:
+                continue
+
+            md5_sum = calc_md5_sum(file_path)
+            if md5_sum != expected_md5:
+                logger.warning(
+                    f"Corrupt model file {file_path}! MD5 should be '{expected_md5}' but is '{md5_sum}'"
+                )
+                download = True
+                continue
+
+            cache[rel_key] = {
+                "md5": md5_sum,
+                "size": stat.st_size,
+                "mtime_ns": stat.st_mtime_ns,
+                "ino": stat.st_ino,
+                "checked_at": now,
+            }
+            cache_dirty = True
+
+    if cache_dirty:
+        _save_cache(cache_path, cache)
+    return download
 def untar(tarball_path: Path, output_path: Path, DICT: dict) -> None:
     """
     Extract the tarball to the output path.
@@ -732,4 +790,4 @@ def swissprot_create_linked_db(db_dir: Path, threads: int =1) -> None:
             pl.col("db_references").list.eval(pl.element().filter(pl.element().struct.field("db_type") == "GO").struct.field("id")).list.drop_nulls().alias("go_ids"),
             pl.row_index().alias("row_index")
         ).explode('accessions')
-        .sink_parquet({db_dir}/'linked_db.parquet', maintain_order=False))
+        .sink_parquet(db_dir/'linked_db.parquet', maintain_order=False))
