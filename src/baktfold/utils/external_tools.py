@@ -12,10 +12,10 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
-
+import pty
 import click
 from loguru import logger
- 
+import re
 
 class ExternalTool:
     """
@@ -149,7 +149,53 @@ class ExternalTool:
                 env=self.env,
             )
             logger.info(f"Done running {self.command_as_str}")
-
+    def run_foldseek(self) -> None:
+      with open(self.out_log, "wb") as stdout_fh, open(self.err_log, "w") as stderr_fh:
+              print(f"Command line: {self.command_as_str}", file=stderr_fh)
+              logger.info(f"Started running {self.command_as_str} ...")
+              master_fd, slave_fd = pty.openpty()
+              in_bar = False
+              buf = b""
+              try:
+                  with subprocess.Popen(self.command, stdin=subprocess.DEVNULL, stdout=slave_fd, stderr=slave_fd, bufsize=0, close_fds=True) as process:
+                      os.close(slave_fd)
+                      slave_fd = -1
+                      while True:
+                          try:
+                              chunk = os.read(master_fd, 4096)
+                          except OSError:
+                              break
+                          if not chunk:
+                              break
+                          stdout_fh.write(chunk)
+                          tokens = re.split(b"([\r\n])", buf + chunk)
+                          buf = tokens.pop() if len(tokens) % 2 == 1 else b""
+                          for i in range(0, len(tokens) - 1, 2):
+                              line = tokens[i]
+                              if not line:
+                                  continue
+                              if line.lstrip().startswith(b"["):
+                                  sys.stdout.buffer.write(b"\r" + line.strip())
+                                  sys.stdout.buffer.flush()
+                                  in_bar = True
+                              elif in_bar:
+                                  sys.stdout.buffer.write(b"\n")
+                                  sys.stdout.buffer.flush()
+                                  in_bar = False
+                      if in_bar:
+                          sys.stdout.buffer.write(b"\n")
+                          sys.stdout.buffer.flush()
+                  if process.returncode != 0:
+                      raise subprocess.CalledProcessError(process.returncode, self.command)
+              except BaseException:
+                  if "process" in locals() and process.poll() is None:
+                      process.kill()
+                  raise
+              finally:
+                  if slave_fd >= 0:
+                      os.close(slave_fd)
+                  os.close(master_fd)
+              logger.info(f"Done running {self.command_as_str}")
     """
     stream to terminal (aria2c) so the user knows how long it is taking
     """

@@ -136,7 +136,7 @@ def run_foldseek_search(
         env=env,
     )
 
-    ExternalTool.run_tool(foldseek_search)
+    ExternalTool.run_foldseek(foldseek_search)
 
 
 
