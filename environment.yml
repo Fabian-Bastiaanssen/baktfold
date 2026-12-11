@@ -15,7 +15,7 @@ dependencies:
   - click >=8.0.0
   - sentencepiece >=0.1.99
   - transformers >=4.34
-  - pytorch >=2.1.2
+  - pytorch =*=cuda*
   - numpy >=1.24
   - h5py >=3.5
   - tqdm >=4.35.0
